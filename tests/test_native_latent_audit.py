@@ -33,3 +33,76 @@ def test_serving_prefix_audit_requires_opt_in_echo_and_finite_loss():
         with pytest.raises(ValueError):
             serving_prefix_nll(row)
     assert serving_prefix_nll({"teacher_prefix_policy": "serving", "nll": 1.25}) == 1.25
+
+
+def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_path):
+    """A tied student may preserve experimental gains, but must not look improved in serving."""
+    import io
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import calibrate_native as calibration
+
+    table = SimpleNamespace(name="token_embd.weight", shape=(1,),
+                            data=np.ones((1, 1)), tensor_type=None)
+    monkeypatch.setattr(calibration, "GGUFReader", lambda _: SimpleNamespace(tensors=[table]))
+    monkeypatch.setattr(calibration, "dequantize", lambda sample, _: sample)
+    monkeypatch.setattr(calibration, "examples", lambda path: [{"prompt": str(path)}])
+    monkeypatch.setattr(calibration, "tokenize", lambda _worker, _source, rows, *_: rows)
+    monkeypatch.setattr(calibration, "digest", lambda _: "digest")
+    writes = []
+
+    def write_sidecar(_path, _source_sha, _config, audit, tensors):
+        writes.append((audit, float(tensors["converter_gate"][0, 0])))
+
+    monkeypatch.setattr(calibration, "write_sidecar", write_sidecar)
+    args = SimpleNamespace(chunk=4, prefix=2, rank=1, tail=0, steps=1,
+                           train=tmp_path / "train", validation=tmp_path / "validation",
+                           calibration_max_tokens=10, worker=tmp_path / "worker",
+                           calibration_device="cpu", retrieval_tokens=11)
+
+    for baseline_wins, candidate_nll, expected, final_gain, teacher_final, serving_final in (
+        (False, 2.0, "candidate_tied", 0.0, 1.0, 2.0),
+        (False, 1.5, "candidate_improved", 0.0, 1.0, 1.5),
+        (False, 2.5, "candidate_rejected", 1.0, 3.0, 2.0),
+        (True, None, "baseline_retained", 1.0, 3.0, 2.0),
+    ):
+        serving_gains = []
+
+        class Engine:
+            def __enter__(self):
+                self.stdin = io.StringIO()
+                self.stdout = self
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def wait(self, _timeout):
+                pass
+
+            def readline(self):
+                request = json.loads(self.stdin.getvalue().splitlines()[-1])
+                _, gain = writes[-1]
+                policy = request["teacher_prefix_policy"]
+                if policy == "serving":
+                    assert request["hierarchy"]["retrieval_tokens"] == 11
+                    serving_gains.append(gain)
+                    nll = 2.0 if gain == 1.0 else candidate_nll
+                else:
+                    nll = 3.0 if gain == 1.0 else (4.0 if baseline_wins else 1.0)
+                return json.dumps({"teacher_prefix_policy": policy, "nll": nll,
+                                   "teacher_latent_rows_peak": 8 if gain == 0 else 0,
+                                   "serving_latent_prefix_eligible": False})
+
+        monkeypatch.setattr(calibration.subprocess, "Popen", lambda *_, **__: Engine())
+        audit = calibration.train(args, "model.gguf", "source-sha", tmp_path / "out.gguf")
+        assert audit["validation_serving_prefix_result"] == expected
+        assert audit["validation_serving_prefix_nll_candidate"] == candidate_nll
+        assert audit["validation_serving_prefix_nll_initial"] == 2.0
+        assert audit["validation_serving_prefix_nll_final"] == serving_final
+        assert audit["validation_nll_final"] == teacher_final
+        assert writes[-1] == (audit, final_gain)
+        assert serving_gains == ([1.0] if baseline_wins else [1.0, 0.0])

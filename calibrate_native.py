@@ -161,10 +161,19 @@ def train(args, source, source_sha, output):
                 if not math.isfinite(after) or after > before:
                     point, after = baseline, before
                 serving_before = score(baseline, validation, prefix_policy="serving")
-                serving_after = (serving_before if point == baseline else
-                                 score(point, validation, prefix_policy="serving"))
-                if serving_after > serving_before:
-                    point, after, serving_after = baseline, before, serving_before
+                serving_candidate = None
+                serving_result = "baseline_retained"
+                serving_after = serving_before
+                if point != baseline:
+                    serving_candidate = score(point, validation, prefix_policy="serving")
+                    if serving_candidate > serving_before:
+                        point, after = baseline, before
+                        serving_result = "candidate_rejected"
+                    elif serving_candidate < serving_before:
+                        serving_after = serving_candidate
+                        serving_result = "candidate_improved"
+                    else:
+                        serving_result = "candidate_tied"
             finally:
                 engine.stdin.close()
                 try:
@@ -177,6 +186,8 @@ def train(args, source, source_sha, output):
              "validation_nll_initial": before, "validation_nll_final": after,
              "validation_serving_prefix_nll_initial": serving_before,
              "validation_serving_prefix_nll_final": serving_after,
+             "validation_serving_prefix_nll_candidate": serving_candidate,
+             "validation_serving_prefix_result": serving_result,
              **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}
