@@ -2567,7 +2567,7 @@ static void calibrate_portable(const char * path, int threads, const GpuOptions 
                                              weights.width, description);
             const auto & rows = request.at("examples");
             double loss = 0;
-            size_t count = 0;
+            size_t count = 0, teacher_latent_rows_peak = 0;
             for (const auto & row : rows) {
                 auto ids = row.at("ids").get<std::vector<llama_token>>();
                 const auto offset = row.at("prompt_tokens").get<size_t>();
@@ -2575,12 +2575,17 @@ static void calibrate_portable(const char * path, int threads, const GpuOptions 
                         "calibration row must contain compressed prompt and a response");
                 std::vector<llama_token> response(ids.begin() + offset, ids.end());
                 ids.resize(offset);
-                loss += hiergen(hierarchy, weights, model.get(), ids, response.size(), threads,
-                                nullptr, {}, {}, {}, &response).at("teacher_nll").get<double>();
+                const auto score = hiergen(hierarchy, weights, model.get(), ids, response.size(), threads,
+                                           nullptr, {}, {}, {}, &response);
+                loss += score.at("teacher_nll").get<double>();
+                teacher_latent_rows_peak =
+                    std::max(teacher_latent_rows_peak, score.at("teacher_latent_rows_peak").get<size_t>());
                 count += response.size();
             }
             require(count > 0 && std::isfinite(loss), "invalid native calibration result");
-            write_json({{"tokens", count}, {"nll", loss / count}});
+            write_json({{"tokens", count}, {"nll", loss / count},
+                        {"teacher_latent_rows_peak", teacher_latent_rows_peak},
+                        {"serving_latent_prefix_eligible", hierarchy.has_learned_converter()}});
         } catch (const std::exception & error) {
             write_json({{"error", error.what()}});
         }

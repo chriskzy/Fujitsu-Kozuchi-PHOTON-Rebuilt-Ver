@@ -13,6 +13,20 @@ from calibration_data import examples, tokenize, write_sidecar
 from converter import digest
 
 
+def latent_serving_audit(score):
+    rows = score.get("teacher_latent_rows_peak")
+    eligible = score.get("serving_latent_prefix_eligible")
+    if type(rows) is not int or rows < 0 or type(eligible) is not bool:
+        status = "unverified_worker"
+        rows, eligible = None, None
+    elif eligible:
+        status = "serving_eligible_unverified"
+    else:
+        status = "teacher_only_latents" if rows else "raw_only"
+    return {"teacher_latent_rows_peak": rows, "serving_latent_prefix_eligible": eligible,
+            "latent_serving_status": status}
+
+
 def train(args, source, source_sha, output):
     chunk, prefix, rank = args.chunk, args.prefix, args.rank
     if not (4 <= chunk <= 2048 and chunk % 4 == 0 and 0 <= args.tail < chunk
@@ -66,6 +80,8 @@ def train(args, source, source_sha, output):
         path = Path(folder) / "candidate.gguf"
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=errors, encoding="utf-8", env=env) as engine:
+            validation_audits = {}
+
             def score(point, rows):
                 path.unlink(missing_ok=True)
                 write_sidecar(path, source_sha, config, {}, parameters(*point))
@@ -81,6 +97,8 @@ def train(args, source, source_sha, output):
                 result = json.loads(line)
                 if "error" in result:
                     raise ValueError(result["error"])
+                if rows is validation:
+                    validation_audits[point] = latent_serving_audit(result)
                 return result["nll"]
 
             baseline = (0.0, 1.0, 1.0)
@@ -138,6 +156,7 @@ def train(args, source, source_sha, output):
     audit = {"backend": "native", "device": args.calibration_device, "train_examples": len(training),
              "validation_examples": len(validation), "train_examples_used": len(training),
              "validation_nll_initial": before, "validation_nll_final": after,
+             **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}
     write_sidecar(output, source_sha, config, audit, parameters(*point))

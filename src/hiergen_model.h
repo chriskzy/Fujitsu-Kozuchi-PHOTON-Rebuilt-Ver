@@ -596,6 +596,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
+    size_t teacher_latent_rows_peak = 0;
     const auto apply_parent = [&](bool rollover) {
         local.reset();
         if (!tools.empty()) {
@@ -609,6 +610,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 });
             if (non_zero_prefix) {
                 local.prefill_latents(prefix_latents, true, use_mtp);
+                if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
         if (!turn.prefix.empty()) {
@@ -898,6 +900,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     if (rendered.end > rendered.begin)
         result["rendered_user_span_tokens"] = rendered.end - rendered.begin;
-    if (teacher) result["teacher_nll"] = teacher_nll;
+    if (teacher) {
+        result["teacher_nll"] = teacher_nll;
+        result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
     return result;
 }
