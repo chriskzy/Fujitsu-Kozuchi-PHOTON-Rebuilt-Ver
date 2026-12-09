@@ -27,6 +27,13 @@ def latent_serving_audit(score):
             "latent_serving_status": status}
 
 
+def serving_prefix_nll(score):
+    nll = score.get("nll")
+    if score.get("teacher_prefix_policy") != "serving" or type(nll) not in (int, float) or not math.isfinite(nll):
+        raise ValueError("native worker did not return a finite serving-prefix NLL; rebuild the worker")
+    return nll
+
+
 def train(args, source, source_sha, output):
     chunk, prefix, rank = args.chunk, args.prefix, args.rank
     if not (4 <= chunk <= 2048 and chunk % 4 == 0 and 0 <= args.tail < chunk
@@ -82,11 +89,16 @@ def train(args, source, source_sha, output):
                               stderr=errors, encoding="utf-8", env=env) as engine:
             validation_audits = {}
 
-            def score(point, rows):
+            def score(point, rows, *, prefix_policy="experimental"):
                 path.unlink(missing_ok=True)
                 write_sidecar(path, source_sha, config, {}, parameters(*point))
                 request = {"hierarchy": {**config, "source_sha256": source_sha, "weights": str(path)},
-                           "examples": rows}
+                           "examples": rows, "teacher_prefix_policy": prefix_policy}
+                if prefix_policy == "serving":
+                    # Native sidecars use generic HierGen profile (no extra
+                    # tool/active-turn tokens); match the converter's raw budget.
+                    retrieval = getattr(args, "retrieval_tokens", None)
+                    request["hierarchy"]["retrieval_tokens"] = 32 if retrieval is None else retrieval
                 engine.stdin.write(json.dumps(request) + "\n")
                 engine.stdin.flush()
                 line = engine.stdout.readline()
@@ -97,6 +109,8 @@ def train(args, source, source_sha, output):
                 result = json.loads(line)
                 if "error" in result:
                     raise ValueError(result["error"])
+                if prefix_policy == "serving":
+                    return serving_prefix_nll(result)
                 if rows is validation:
                     validation_audits[point] = latent_serving_audit(result)
                 return result["nll"]
@@ -146,6 +160,11 @@ def train(args, source, source_sha, output):
                     point, after = zero_point, zero_val
                 if not math.isfinite(after) or after > before:
                     point, after = baseline, before
+                serving_before = score(baseline, validation, prefix_policy="serving")
+                serving_after = (serving_before if point == baseline else
+                                 score(point, validation, prefix_policy="serving"))
+                if serving_after > serving_before:
+                    point, after, serving_after = baseline, before, serving_before
             finally:
                 engine.stdin.close()
                 try:
@@ -156,6 +175,8 @@ def train(args, source, source_sha, output):
     audit = {"backend": "native", "device": args.calibration_device, "train_examples": len(training),
              "validation_examples": len(validation), "train_examples_used": len(training),
              "validation_nll_initial": before, "validation_nll_final": after,
+             "validation_serving_prefix_nll_initial": serving_before,
+             "validation_serving_prefix_nll_final": serving_after,
              **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}

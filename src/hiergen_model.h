@@ -556,7 +556,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     llama_sampler * sampler, const TextBoundary & boundary,
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr,
-                    SamplingParams sampling = {}, RenderedUserSpan rendered = {}) {
+                    SamplingParams sampling = {}, RenderedUserSpan rendered = {},
+                    bool allow_experimental_teacher_prefix = true) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -593,7 +594,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const auto user_header = recall.user_header_range();
     const int user_hdr_begin = user_header.first;
     const int user_hdr_end = user_header.second;
-    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
+    const bool use_latent_prefix = hierarchy.has_learned_converter() ||
+                                   (teacher && allow_experimental_teacher_prefix);
     int archived = archive;
     int copied = 0;
     size_t teacher_latent_rows_peak = 0;
