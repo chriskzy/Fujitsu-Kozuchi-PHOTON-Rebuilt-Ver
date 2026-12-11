@@ -27,10 +27,13 @@ def latent_serving_audit(score):
             "latent_serving_status": status}
 
 
-def serving_prefix_nll(score):
+def serving_prefix_nll(score, target_tokens):
     nll = score.get("nll")
     if score.get("teacher_prefix_policy") != "serving" or type(nll) not in (int, float) or not math.isfinite(nll):
         raise ValueError("native worker did not return a finite serving-prefix NLL; rebuild the worker")
+    scored_tokens = score.get("tokens")
+    if target_tokens <= 0 or type(scored_tokens) is not int or scored_tokens != target_tokens:
+        raise ValueError("native worker did not score all serving-prefix target tokens")
     audit = latent_serving_audit(score)
     if audit["latent_serving_status"] in {"unverified_worker", "teacher_only_latents"}:
         raise ValueError("native worker returned an inconsistent serving-prefix latent audit; rebuild the worker")
@@ -47,6 +50,7 @@ def train(args, source, source_sha, output):
         raise ValueError("the calibration and validation prompts must be distinct")
     training = tokenize(args.worker, source, train_rows, args.calibration_max_tokens, chunk)
     validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
+    validation_target_tokens = sum(len(row["ids"]) - row["prompt_tokens"] for row in validation)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
     indices = np.linspace(0, len(table.data) - 1, min(512, len(table.data)), dtype=np.int64)
@@ -91,6 +95,7 @@ def train(args, source, source_sha, output):
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=errors, encoding="utf-8", env=env) as engine:
             validation_audits = {}
+            serving_latent_peaks = {}
 
             def score(point, rows, *, prefix_policy="experimental"):
                 path.unlink(missing_ok=True)
@@ -113,7 +118,9 @@ def train(args, source, source_sha, output):
                 if "error" in result:
                     raise ValueError(result["error"])
                 if prefix_policy == "serving":
-                    return serving_prefix_nll(result)
+                    nll = serving_prefix_nll(result, validation_target_tokens)
+                    serving_latent_peaks[point] = result["teacher_latent_rows_peak"]
+                    return nll
                 if rows is validation:
                     validation_audits[point] = latent_serving_audit(result)
                 return result["nll"]
@@ -191,6 +198,9 @@ def train(args, source, source_sha, output):
              "validation_serving_prefix_nll_final": serving_after,
              "validation_serving_prefix_nll_candidate": serving_candidate,
              "validation_serving_prefix_result": serving_result,
+             "validation_serving_prefix_target_tokens": validation_target_tokens,
+             "validation_serving_prefix_latent_rows_peak_initial": serving_latent_peaks[baseline],
+             "validation_serving_prefix_latent_rows_peak_final": serving_latent_peaks[point],
              **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}

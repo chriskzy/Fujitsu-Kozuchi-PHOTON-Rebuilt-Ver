@@ -31,20 +31,22 @@ def test_serving_prefix_audit_requires_opt_in_echo_and_finite_loss():
                 {"teacher_prefix_policy": "serving", "nll": float("inf")},
                 {"teacher_prefix_policy": "serving", "nll": True}):
         with pytest.raises(ValueError):
-            serving_prefix_nll(row)
-    receipt = {"teacher_prefix_policy": "serving", "nll": 1.25,
+            serving_prefix_nll(row, 5)
+    receipt = {"teacher_prefix_policy": "serving", "nll": 1.25, "tokens": 5,
                "teacher_latent_rows_peak": 0, "serving_latent_prefix_eligible": False}
-    assert serving_prefix_nll(receipt) == 1.25
+    assert serving_prefix_nll(receipt, 5) == 1.25
     assert serving_prefix_nll(dict(receipt, teacher_latent_rows_peak=4,
-                                   serving_latent_prefix_eligible=True)) == 1.25
+                                   serving_latent_prefix_eligible=True), 5) == 1.25
     for updates in ({"teacher_latent_rows_peak": 4}, {"teacher_latent_rows_peak": True},
                     {"teacher_latent_rows_peak": -1}, {"serving_latent_prefix_eligible": None},
-                    {"serving_latent_prefix_eligible": 0}):
+                    {"serving_latent_prefix_eligible": 0},
+                    {"tokens": 4}, {"tokens": 6}, {"tokens": 0}, {"tokens": True},
+                    {"tokens": 5.0}):
         with pytest.raises(ValueError):
-            serving_prefix_nll(dict(receipt, **updates))
-    for missing in ("teacher_latent_rows_peak", "serving_latent_prefix_eligible"):
+            serving_prefix_nll(dict(receipt, **updates), 5)
+    for missing in ("teacher_latent_rows_peak", "serving_latent_prefix_eligible", "tokens"):
         with pytest.raises(ValueError):
-            serving_prefix_nll({k: v for k, v in receipt.items() if k != missing})
+            serving_prefix_nll({k: v for k, v in receipt.items() if k != missing}, 5)
 
 
 def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_path):
@@ -62,7 +64,10 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
     monkeypatch.setattr(calibration, "GGUFReader", lambda _: SimpleNamespace(tensors=[table]))
     monkeypatch.setattr(calibration, "dequantize", lambda sample, _: sample)
     monkeypatch.setattr(calibration, "examples", lambda path: [{"prompt": str(path)}])
-    monkeypatch.setattr(calibration, "tokenize", lambda _worker, _source, rows, *_: rows)
+    monkeypatch.setattr(calibration, "tokenize", lambda _worker, _source, rows, *_: [
+        dict(rows[0], ids=list(range(6)), prompt_tokens=4),
+        dict(rows[0], ids=list(range(8)), prompt_tokens=5),
+    ])
     monkeypatch.setattr(calibration, "digest", lambda _: "digest")
     writes = []
 
@@ -105,7 +110,7 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
                     nll = 2.0 if gain == 1.0 else candidate_nll
                 else:
                     nll = 3.0 if gain == 1.0 else (4.0 if baseline_wins else 1.0)
-                return json.dumps({"teacher_prefix_policy": policy, "nll": nll,
+                return json.dumps({"teacher_prefix_policy": policy, "nll": nll, "tokens": 5,
                                    "teacher_latent_rows_peak": 8 if policy == "experimental" and gain == 0 else 0,
                                    "serving_latent_prefix_eligible": False})
 
@@ -116,6 +121,9 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
         assert audit["validation_serving_prefix_nll_initial"] == 2.0
         assert audit["validation_serving_prefix_nll_final"] == serving_final
         assert audit["validation_nll_final"] == teacher_final
+        assert audit["validation_serving_prefix_target_tokens"] == 5
+        assert audit["validation_serving_prefix_latent_rows_peak_initial"] == 0
+        assert audit["validation_serving_prefix_latent_rows_peak_final"] == 0
         assert audit["latent_serving_status"] == (
             "teacher_only_latents" if final_gain == 0 else "raw_only")
         assert writes[-1] == (audit, final_gain)
