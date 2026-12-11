@@ -32,7 +32,19 @@ def test_serving_prefix_audit_requires_opt_in_echo_and_finite_loss():
                 {"teacher_prefix_policy": "serving", "nll": True}):
         with pytest.raises(ValueError):
             serving_prefix_nll(row)
-    assert serving_prefix_nll({"teacher_prefix_policy": "serving", "nll": 1.25}) == 1.25
+    receipt = {"teacher_prefix_policy": "serving", "nll": 1.25,
+               "teacher_latent_rows_peak": 0, "serving_latent_prefix_eligible": False}
+    assert serving_prefix_nll(receipt) == 1.25
+    assert serving_prefix_nll(dict(receipt, teacher_latent_rows_peak=4,
+                                   serving_latent_prefix_eligible=True)) == 1.25
+    for updates in ({"teacher_latent_rows_peak": 4}, {"teacher_latent_rows_peak": True},
+                    {"teacher_latent_rows_peak": -1}, {"serving_latent_prefix_eligible": None},
+                    {"serving_latent_prefix_eligible": 0}):
+        with pytest.raises(ValueError):
+            serving_prefix_nll(dict(receipt, **updates))
+    for missing in ("teacher_latent_rows_peak", "serving_latent_prefix_eligible"):
+        with pytest.raises(ValueError):
+            serving_prefix_nll({k: v for k, v in receipt.items() if k != missing})
 
 
 def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_path):
@@ -94,7 +106,7 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
                 else:
                     nll = 3.0 if gain == 1.0 else (4.0 if baseline_wins else 1.0)
                 return json.dumps({"teacher_prefix_policy": policy, "nll": nll,
-                                   "teacher_latent_rows_peak": 8 if gain == 0 else 0,
+                                   "teacher_latent_rows_peak": 8 if policy == "experimental" and gain == 0 else 0,
                                    "serving_latent_prefix_eligible": False})
 
         monkeypatch.setattr(calibration.subprocess, "Popen", lambda *_, **__: Engine())
@@ -104,5 +116,7 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
         assert audit["validation_serving_prefix_nll_initial"] == 2.0
         assert audit["validation_serving_prefix_nll_final"] == serving_final
         assert audit["validation_nll_final"] == teacher_final
+        assert audit["latent_serving_status"] == (
+            "teacher_only_latents" if final_gain == 0 else "raw_only")
         assert writes[-1] == (audit, final_gain)
         assert serving_gains == ([1.0] if baseline_wins else [1.0, 0.0])

@@ -31,6 +31,9 @@ def serving_prefix_nll(score):
     nll = score.get("nll")
     if score.get("teacher_prefix_policy") != "serving" or type(nll) not in (int, float) or not math.isfinite(nll):
         raise ValueError("native worker did not return a finite serving-prefix NLL; rebuild the worker")
+    audit = latent_serving_audit(score)
+    if audit["latent_serving_status"] in {"unverified_worker", "teacher_only_latents"}:
+        raise ValueError("native worker returned an inconsistent serving-prefix latent audit; rebuild the worker")
     return nll
 
 
