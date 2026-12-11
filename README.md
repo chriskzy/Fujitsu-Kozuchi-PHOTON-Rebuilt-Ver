@@ -9,17 +9,21 @@ This is an unofficial implementation, not an official Fujitsu project.
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.2.2 (experimental)
+## α1.4 (experimental prerelease)
 
-This release adds [PHOTON-Adapter](PHOTON-ADAPTER.md) as a separate research tool and [HPC mock and dry-run tools](HPC-AGENT.md). Neither is used by normal `.photon` conversion or inference. No long-context accuracy improvement has been demonstrated.
+[α1.4 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [Changelog](CHANGELOG.md)
 
-α1.2.1 reduces memory use in optional PyTorch MTP calibration. See the [changelog](CHANGELOG.md) for the scope and test results.
+Opt in to placing the archived user role header before the learned HierGen prefix with:
 
-α1.2 added Windows CUDA builds (verified by the contributor on Windows 11 ARM64; Windows x64 is not yet verified). See the [Windows setup](#windows-arm64-vulkan-and-cuda-setup) and [changelog](CHANGELOG.md).
+```bash
+python photon.py chat model.photon --header-first
+```
 
-New in α1.1.1: Apple Silicon CPU builds, Windows ARM64 and Vulkan support, and calibration and diagnostic updates. See the [changelog](CHANGELOG.md).
+The flag requires an updated worker and a bundle with a learned converter. The built-in reader and default behavior are unchanged. The tested Inkling path adds two template role markers. Short uncompressed prompts and turns with a retained tool declaration or active turn prefix use the existing path.
 
-New in α1.1: Linux CUDA inference for the public Inkling `.photon` sample. See the [CUDA setup guide](CUDA.md).
+On 60 previously evaluated LongBench v2 development questions, the public CLI went from 15 correct answers with α1.3 to 19 with α1.4 and `--header-first` (+6.67 percentage points, paired 95% CI −1.67 to +16.67). A general accuracy gain remains unverified. The optional [frozen research replay](research/header-first-replay/) uses a separate worker with a full task header and explicit original-text ranges.
+
+For previous releases, see the [changelog](CHANGELOG.md).
 
 This is an experimental version. You may encounter bugs.
 

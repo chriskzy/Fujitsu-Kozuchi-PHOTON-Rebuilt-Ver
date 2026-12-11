@@ -1218,7 +1218,14 @@ public:
         }
         for (int i = newest_text - 1; i >= search_lo; --i) {
             const auto text = piece(prompt[i]);
-            if (text.find('\n') != std::string::npos) {
+            const auto newline = text.find('\n');
+            if (i == newest_text - 1 && newline != std::string::npos &&
+                text.find_first_not_of(" \t\r\n", newline) == std::string::npos) {
+                // Some tokenizers merge final punctuation and a trailing newline.
+                // That ends the current line, rather than introducing a new one.
+                continue;
+            }
+            if (newline != std::string::npos) {
                 return text.back() == '\n' ? i + 1 : i;
             }
         }
@@ -1229,6 +1236,30 @@ public:
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
     std::vector<llama_token> retrieve_records(int old_end) {
+        auto original = retrieve_records(old_end, false);
+        if (std::none_of(records.begin(), records.end(), [old_end](const Record & record) {
+                return record.start < old_end && record.suffix_excluded;
+            })) return original;
+
+        // Keep the original spans if the explicit-exclusion variant would
+        // restore more tokens or decoded bytes.
+        auto original_ranges = restored_ranges;
+        auto candidate = retrieve_records(old_end, true);
+        const auto bytes = [&](const std::vector<llama_token> & ids) {
+            size_t n = 0;
+            char unused = '\0';
+            for (auto token : ids) {
+                const auto size = llama_token_to_piece(vocab, token, &unused, 0, 0, false);
+                n += size < 0 ? -size : size;
+            }
+            return n;
+        };
+        if (candidate.size() <= original.size() && bytes(candidate) <= bytes(original)) return candidate;
+        restored_ranges = std::move(original_ranges);
+        return original;
+    }
+
+    std::vector<llama_token> retrieve_records(int old_end, bool suffix_policy) {
         if (!limit || old_end <= 0) return {};
         const auto & s = span();
         if (s.kind == UserSpan::Kind::none) return retrieve_diverse(old_end);
@@ -1239,6 +1270,9 @@ public:
         if (record_prompt_end != end) build_records(begin, end);
         if (records.empty()) return retrieve_diverse(old_end);
 
+        const auto excluded = [&](const Record & record) {
+            return record.excluded || (suffix_policy && record.suffix_excluded);
+        };
         std::vector<size_t> selected;
         uint32_t covered = 0;
         // Reserve space for three complete evidence records and a bounded
@@ -1248,7 +1282,7 @@ public:
         // Its remainder is already present in the exact local window.
         int bridge = cutoff;
         for (const auto & record : records) {
-            if (!record.excluded && record.start < cutoff && cutoff <= record.end &&
+            if (!excluded(record) && record.start < cutoff && cutoff < record.end &&
                 record.end - record.start <= 2 * limit &&
                 cutoff - record.start <= limit) {
                 bridge = record.start;
@@ -1257,14 +1291,14 @@ public:
             }
         }
         const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
-            return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
+            return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
         }) >= 2;
         for (int slot = 0; slot < 3; ++slot) {
             double best = 0;
             size_t found = records.size();
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto & record = records[i];
-                if (record.end > bridge || record.end - record.start > remaining || record.excluded ||
+                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
                     (focused_reference && !record.has_reference) ||
                     std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
                 const uint32_t new_terms = record.terms & ~covered;
@@ -1284,7 +1318,7 @@ public:
         }
         if (selected.size() < (s.kind == UserSpan::Kind::inkling ? 2u : 1u) &&
             std::none_of(records.begin(),records.end(),
-                [](const Record & record) { return record.excluded; })) {
+                excluded)) {
             auto legacy = retrieve_diverse(old_end);
             if (legacy.empty() && !selected.empty()) {
                 restored_ranges = json::array();
@@ -1342,6 +1376,7 @@ private:
         uint32_t terms;
         double phrase_score;
         bool excluded;
+        bool suffix_excluded;
         bool has_reference;
     };
 
@@ -1673,6 +1708,19 @@ private:
         return end > 48 ? std::string_view{} : line.substr(0,end);
     }
 
+    // Reference IDs use ASCII letters, digits, hyphens and underscores.
+    // A clipped token window is not an identifier boundary.
+    static bool reference_char(unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '-' || c == '_';
+    }
+
+    static bool reference_boundary(std::string_view text, size_t first, size_t last,
+                                   bool left_continues, bool right_continues) {
+        return !(first ? reference_char(text[first - 1]) : left_continues) &&
+               !(last < text.size() ? reference_char(text[last]) : right_continues);
+    }
+
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
@@ -1697,13 +1745,27 @@ private:
                  })) lines.pop_back();
         if (lines.size() < 3) return;
         const int query_start = std::max(lines.back().first, end - 128);
+        const auto reference_continues = [&](int token, int step) {
+            for (int i = token; i >= begin && i < end; i += step) {
+                if (llama_vocab_is_control(vocab, prompt[i])) return false;
+                const auto & text = cache.at(prompt[i]);
+                if (!text.empty()) return reference_char(step < 0 ? text.back() : text.front());
+            }
+            return false;
+        };
+        const int query_begin = std::max(lines.back().first, end - 256);
         std::string query_text;
-        for (int i = std::max(lines.back().first, end - 256); i < end; ++i) query_text += cache.at(prompt[i]);
+        for (int i = query_begin; i < end; ++i) query_text += cache.at(prompt[i]);
         const auto labels = excluded_labels(query_text);
-        static const std::regex reference_pattern(R"([[:alpha:]][[:alnum:]]{0,15}[-_][0-9][[:alnum:]-]{1,20})");
+        static const std::regex reference_pattern(R"([A-Za-z][A-Za-z0-9]{0,15}[-_][0-9][A-Za-z0-9-]{1,20})");
+        const bool query_left_continues = reference_continues(query_begin - 1, -1);
         std::vector<std::string> references;
         for (std::sregex_iterator it(query_text.begin(),query_text.end(),reference_pattern), last;
-             it != last; ++it) references.push_back(it->str());
+             it != last; ++it) {
+            const size_t start = it->position();
+            if (reference_boundary(query_text, start, start + it->length(), query_left_continues, false))
+                references.push_back(it->str());
+        }
         std::unordered_map<std::string,int> query;
         std::unordered_map<uint64_t,int> phrases;
         const auto join = [](llama_token a, llama_token b) {
@@ -1768,13 +1830,29 @@ private:
             std::string raw;
             for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
             const auto heading = record_heading(raw);
-            const bool excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
+            const auto normalized = labels.empty() ? std::string{} : ascii_lower(trim_spaces(heading));
+            const bool excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
                 return heading.find(label) != std::string_view::npos;
             });
+            constexpr std::string_view suffix = " only";
+            bool suffix_excluded = false;
+            if (!excluded && normalized.size() > suffix.size() &&
+                normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                const auto parent_heading = normalized.substr(0, normalized.size() - suffix.size());
+                suffix_excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
+                    return parent_heading == label || parent_heading + "s" == label;
+                });
+            }
             const bool has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
-                return raw.find(ref) != std::string::npos;
+                for (size_t start = raw.find(ref); start != std::string::npos; start = raw.find(ref, start + 1)) {
+                    const size_t stop = start + ref.size();
+                    if (reference_boundary(raw, start, stop,
+                            start == 0 && reference_continues(line.first - 1, -1),
+                            stop == raw.size() && reference_continues(line.second, 1))) return true;
+                }
+                return false;
             });
-            records.push_back({a,b,terms,score,excluded,has_reference});
+            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
         }
     }
 
@@ -2180,14 +2258,18 @@ public:
     }
 
     bool portable_mode() const { return manifest.at("format") == portable_format; }
+    bool supports_header_first() const {
+        return portable_mode() && learned && learned->has_learned_converter();
+    }
 
     json generate(const std::vector<llama_token> & prompt, int budget, int threads,
                   llama_sampler * sampler = nullptr, const TextBoundary & boundary = {},
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
-                  SamplingParams sampling = {}, RenderedUserSpan rendered = {}) {
+                  SamplingParams sampling = {}, RenderedUserSpan rendered = {},
+                  bool header_first = false, int inkling_header_begin = -1) {
         if (learned) {
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2579,7 +2661,7 @@ static void calibrate_portable(const char * path, int threads, const GpuOptions 
                 std::vector<llama_token> response(ids.begin() + offset, ids.end());
                 ids.resize(offset);
                 const auto score = hiergen(hierarchy, weights, model.get(), ids, response.size(), threads,
-                                           nullptr, {}, {}, {}, &response, {}, {}, prefix_policy == "experimental");
+                                           nullptr, {}, {}, {}, &response, {}, {}, false, -1, prefix_policy == "experimental");
                 loss += score.at("teacher_nll").get<double>();
                 teacher_latent_rows_peak =
                     std::max(teacher_latent_rows_peak, score.at("teacher_latent_rows_peak").get<size_t>());
@@ -2676,11 +2758,12 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     };
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
-                {"framed_tools", !portable}});
+                {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix;
+        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first;
+        int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
@@ -2752,6 +2835,9 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             reference = offline_probe && request.value("reference", false);
             omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
             require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
+            header_first = request.value("header_first", false);
+            require(!header_first || runtime.supports_header_first(),
+                    "header-first requires a portable bundle with a learned converter");
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -2790,6 +2876,15 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             prompt = tokenize(runtime.get(), text, context_limit - 1);
             if (portable && request.contains("rendered_user_bytes"))
                 rendered = rendered_user_span(runtime.get(), text, prompt, request["rendered_user_bytes"]);
+            if (header_first && request.contains("header_user_bytes")) {
+                const auto bounds = rendered_user_span(runtime.get(), text, prompt, request["header_user_bytes"]);
+                const auto user = control_token("<|message_user|>");
+                const auto content = control_token("<|content_text|>");
+                if (user != LLAMA_TOKEN_NULL && content != LLAMA_TOKEN_NULL &&
+                    bounds.begin >= 2 && prompt[bounds.begin - 2] == user && prompt[bounds.begin - 1] == content) {
+                    inkling_header_begin = bounds.begin - 2;
+                }
+            }
             budget = std::min(requested, context_limit - static_cast<int>(prompt.size()));
             if (offline_probe && request.value("state_footprint", false)) {
                 require(!stream, "state footprint is an offline diagnostic");
@@ -2853,7 +2948,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered);
+                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }

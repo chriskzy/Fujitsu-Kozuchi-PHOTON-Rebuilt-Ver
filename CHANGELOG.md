@@ -2,6 +2,20 @@
 
 ## Unreleased / 未リリース / 尚未发布
 
+## α1.4 — 2026-12-11
+
+- 通常CLIに試験用の `chat --header-first` を追加。既定動作と原文検索は維持し、条件を満たすチャットのユーザーロールヘッダを学習済み潜在行の前に置きます。 / Add experimental `chat --header-first`. Preserve the default behavior and built-in reader. For eligible chat prompts, prefill the user role header before the learned prefix. / 新增试验选项 `chat --header-first`。保留默认行为及内置检索，在符合条件时将用户角色标头放在已训练的潜在前缀之前。
+- タスクヘッダと原文復元範囲を固定した研究ワーカーの1問再現を追加。 / Include a one-case replay of the research worker with frozen task and readback ranges. / 提供冻结任务标头及原文恢复范围的研究 worker 单题复现。
+
+## α1.3 — 2026-12-10
+
+- [PR #30](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/30) 見出し末尾の only を考慮し、復元トークン数・バイト数を増やさず除外を反映。 / Honor terminal «only» in selected headings without increasing recall tokens or bytes. / 处理标题末尾的 only，并保持恢复的 token 数和字节数不增加。
+- [PR #31](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/31) 句読点と末尾改行が同一トークンのときも、上限内の指示を保持。 / Preserve bounded instructions when punctuation and the final newline share a token. / 标点与末尾换行合为同一 token 时，在原预算内保留指令。
+- [PR #32](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/32) 圧縮境界をまたぐ記録だけを連結し、除外判定を維持。 / Bridge only archived records that cross the cutoff, retaining record exclusions. / 仅桥接跨越截断边界的记录，并保留排除判断。
+- [PR #33](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/33) 構造化された参照IDの識別子境界を確認し、部分一致による誤認を防止。 / Match structured reference IDs at full identifier boundaries. / 在完整标识符边界匹配结构化引用 ID，避免子串误匹配。
+
+- [PR #27](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/27) HierGenの厳格なC++17ビルド互換性を修正。推論アルゴリズムは変更なし。 / Fixed strict C++17 build compatibility in HierGen. The inference algorithm is unchanged. / 修复 HierGen 在严格 C++17 模式下的构建兼容性，推理算法不变。
+
 ## α1.2.2 — 2026-12-09
 
 - [PR #26](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/26) PHOTON-Adapterの実験とHPCの模擬実行・ドライランを追加。既存の `.photon` 変換・校正・推論は変更なし。実SlurmはCLIでは無効。長文読解の改善とAdapterのInkling対応は未確認。 / Added separate PHOTON-Adapter experiments and HPC mock/dry-run tooling. Existing `.photon` conversion, calibration, and inference are unchanged. Live Slurm is disabled in the CLI; long-context gains and Inkling adapter support are unverified. / 新增独立的 PHOTON-Adapter 实验及 HPC 模拟和试运行工具。现有 `.photon` 转换、校准和推理不变。CLI 禁用实际 Slurm 提交；尚未验证长文本阅读改进及 Adapter 对 Inkling 的支持。
